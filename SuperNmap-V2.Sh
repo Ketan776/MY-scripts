@@ -5,6 +5,11 @@
 
 BASE_DIR="/tmp/SuperNmap"    # each target gets its own folder inside
 
+DJOBS=8        # discovery scans run at the same time
+PJOBS=8        # port scans run at the same time
+UDP_TOP=100    # number of UDP ports for the -sU scan (Nmap default is 1000)
+FAST=(-T4 --min-rate 1000 --max-retries 2)    # speed settings for port scans
+
 die() { echo "[!] $*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "Run as root: sudo $0"
@@ -14,12 +19,7 @@ command -v ip >/dev/null || die "'ip' command not found (install iproute2)"
 # Create a directory if missing; refuse symlinks
 make_dir() {
     [[ -L $1 ]] && die "$1 is a symlink, refusing to use it"
-    if [[ -d $1 ]]; then
-        echo "[*] $1 already exists"
-    else
-        mkdir -p "$1" || die "Cannot create $1"
-        echo "[+] Created $1"
-    fi
+    mkdir -p "$1" || die "Cannot create $1"
 }
 
 # Step 0: main directory
@@ -51,6 +51,9 @@ IFACE=${IFACE:-${DEF_IF:-eth0}}
 ip link show "$IFACE" >/dev/null 2>&1 || die "Interface $IFACE not found"
 
 read -rp "Run the SLAAC script? It sends router advertisements (test lab only) [y/N]: " SLAAC
+read -rp "Zombie IP for idle scan -sI (Enter to skip): " ZOMBIE
+read -rsp "FTP bounce server for -b, as user:pass@server (hidden, Enter to skip): " FTP
+echo; echo
 
 touch "$RESULT" "$OTHER" || die "Cannot write in $WORK_DIR"
 
@@ -69,7 +72,7 @@ extract_ips() {
             if ($0 ~ /^\|_/) dhcp=0
         }' "$1")
     # IPv4
-    grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' <<< "$lines"
+    grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' <<< "$lines" | grep -vxE '0\.0\.0\.0|255\.255\.255\.255'
     # IPv6 (skips MAC addresses, multicast and loopback)
     grep -oiE '[0-9a-f]*(:[0-9a-f]*){2,7}' <<< "$lines" |
         awk -F: '(/::/ || NF==8) && !/^[Ff][Ff]/ && $0!="::" && $0!="::1"'
@@ -82,42 +85,64 @@ add_host() {
     printf '%s\t%s\n' "$ip" "$method" >> "$file"
 }
 
-N=0
-# run "<label>" <live|info> <nmap args...>
-run() {
-    local label=$1 mode=$2; shift 2
-    N=$((N+1))
-    local raw="$RUN_DIR/$N.txt" new=0 ip
-    echo "[*] $label: nmap $*"
-    if ! nmap "$@" > "$raw" 2>&1; then
-        echo "    [!] failed: $(tail -n1 "$raw")"
-        return
-    fi
-    if [[ $mode == info ]]; then
-        echo "    saved to $raw (does not prove a host is live)"
-        return
-    fi
-    while read -r ip; do
-        [[ -z $ip ]] && continue
-        if [[ $ip == *:* ]] || grep -qxF "$ip" "$SCOPE"; then
-            add_host "$RESULT" "$ip" "$label" && { echo "    [+] new host: $ip"; new=$((new+1)); }
-        else
-            add_host "$OTHER" "$ip" "$label"
-        fi
-    done < <(extract_ips "$raw" | sort -u)
-    echo "    new hosts: $new"
+LOG="$RUN_DIR/errors.log"
+: > "$LOG"
+trap 'echo; echo "Stopped."; trap - INT TERM; kill 0' INT TERM
+
+# ---------- progress and parallel jobs ----------
+progress() {    # progress "<title>" <done> <total>
+    printf '\r%-15s %3d%%' "$1" $(( $3 ? $2 * 100 / $3 : 100 ))
 }
 
-echo; echo "=== 1. Basic scans ==="
+start_stage() {    # start_stage "<title>" <total> <max jobs>
+    TITLE=$1 TOTAL=$2 MAX=$3 DONE=0 RUNNING=0
+    progress "$TITLE" 0 "$TOTAL"
+}
+
+reap() {    # wait for one job to finish
+    wait -n
+    RUNNING=$((RUNNING-1)) DONE=$((DONE+1))
+    progress "$TITLE" "$DONE" "$TOTAL"
+}
+
+submit() {    # run a command in the background, limited to MAX jobs
+    while (( RUNNING >= MAX )); do reap; done
+    "$@" &
+    RUNNING=$((RUNNING+1))
+}
+
+finish_stage() {
+    while (( RUNNING > 0 )); do reap; done
+    progress "$TITLE" 1 1
+    echo
+}
+
+# ---------- live host discovery ----------
+LABELS=() MODES=() CMDS=()
+declare -A SEEN
+# run "<label>" <live|info> <nmap args...>   (adds the scan to the queue)
+run() {
+    local label=$1 mode=$2; shift 2
+    [[ -n ${SEEN["$*"]} ]] && return    # skip an identical command
+    SEEN["$*"]=1
+    LABELS+=("$label") MODES+=("$mode") CMDS+=("$(printf '%q ' "$@")")
+}
+
+discover() {    # discover <number>
+    local -a args
+    eval "args=(${CMDS[$1]})"
+    nmap -T4 "${args[@]}" > "$RUN_DIR/$1.txt" 2>&1 \
+        || echo "${LABELS[$1]}: $(tail -n1 "$RUN_DIR/$1.txt")" >> "$LOG"
+}
+
+# 1. Basic scans
 run "ping-sweep"   live -sn "$TARGET"
 run "no-dns"       live -sn -n "$TARGET"
 run "reverse-dns"  live -sn -R "$TARGET"
 run "list-scan"    info -sL "$TARGET"
-run "skip-ping-Pn" info -Pn "$TARGET"
 
-echo; echo "=== 2. Probe methods ==="
+# 2. Probe methods (--disable-arp-ping makes them really run on a local subnet)
 run "ARP"            live -sn -PR "$TARGET"
-# --disable-arp-ping makes these probes really run on a local subnet
 NOARP=(-sn --disable-arp-ping)
 run "ICMP-echo"      live "${NOARP[@]}" -PE "$TARGET"
 run "ICMP-timestamp" live "${NOARP[@]}" -PP "$TARGET"
@@ -128,80 +153,172 @@ run "UDP"            live "${NOARP[@]}" -PU53,161 "$TARGET"
 run "SCTP"           live "${NOARP[@]}" -PY80 "$TARGET"
 run "IP-protocol"    live "${NOARP[@]}" -PO1,2,4 "$TARGET"
 
-echo; echo "=== 3. IPv6 and broadcast discovery ==="
+# 3. IPv6 and broadcast discovery
 run "v6-echo-newtargets" live -6 -sn --script targets-ipv6-multicast-echo --script-args newtargets -e "$IFACE"
 run "broadcast-ping"     live --script broadcast-ping -e "$IFACE"
 
-echo; echo "=== 4. IPv4 broadcast discovery ==="
+# 4. IPv4 broadcast discovery
 for s in broadcast-ping broadcast-igmp-discovery broadcast-dns-service-discovery \
          broadcast-netbios-master-browser broadcast-upnp-info broadcast-wsdd-discover \
          broadcast-dhcp-discover broadcast-listener lltd-discovery; do
     run "$s" live --script "$s" -e "$IFACE"
 done
 
-echo; echo "=== 5. IPv6 discovery ==="
+# 5. IPv6 discovery
 V6=(targets-ipv6-multicast-echo targets-ipv6-multicast-invalid-dst targets-ipv6-multicast-mld)
 [[ $SLAAC =~ ^[Yy]$ ]] && V6+=(targets-ipv6-multicast-slaac)
 for s in "${V6[@]}"; do
     run "$s" live -6 --script "$s" -e "$IFACE"
 done
 
-echo; echo "=== 6. Passive and path-based discovery ==="
+# 6. Passive and path-based discovery
 run "sniffer"    live --script targets-sniffer --script-args targets-sniffer.timeout=30s -e "$IFACE"
-run "traceroute" live --traceroute --script targets-traceroute --script-args newtargets "$TARGET"
+run "traceroute" live -sn --traceroute --script targets-traceroute --script-args newtargets "$TARGET"
 
-echo; echo "=== 7. newtargets feed ==="
+# 7. newtargets feed
 run "feed-broadcast-ping" live -sn --script broadcast-ping --script-args newtargets -e "$IFACE"
 V6_LIST=$(IFS=,; echo "${V6[*]}")
 run "feed-ipv6" live -6 -sn --script "$V6_LIST" --script-args newtargets -e "$IFACE"
 
-# Port scan one host and append the results to Open-Port.Text
-scan_ports() {
-    local ip=$1 opts=() grepfile open
+start_stage "Live host scan" ${#CMDS[@]} "$DJOBS"
+for i in "${!CMDS[@]}"; do submit discover "$i"; done
+finish_stage
+
+# Collect the results in the original order
+for i in "${!CMDS[@]}"; do
+    [[ ${MODES[$i]} == info ]] && continue
+    while read -r ip; do
+        [[ -z $ip ]] && continue
+        if [[ $ip == *:* ]] || grep -qxF "$ip" "$SCOPE"; then
+            add_host "$RESULT" "$ip" "${LABELS[$i]}"
+        else
+            add_host "$OTHER" "$ip" "${LABELS[$i]}"
+        fi
+    done < <(extract_ips "$RUN_DIR/$i.txt" | sort -u)
+done
+
+# ---------- port scanning ----------
+# Format of each entry: "<title>|<nmap arguments>"
+SCANS=(
+    # 1. TCP scan types
+    "SYN|-sS"
+    "Connect|-sT"
+    "ACK|-sA"
+    "Window|-sW"
+    "Maimon|-sM"
+    "Null|-sN"
+    "FIN|-sF"
+    "Xmas|-sX"
+    "Custom flags|--scanflags SYNFIN"
+    # 2. Other protocols
+    "UDP|-sU --top-ports $UDP_TOP --max-retries 1"
+    "SCTP INIT|-sY"
+    "SCTP COOKIE-ECHO|-sZ"
+    "IP protocols|-sO -p 0-254"
+    # 3. Port selection
+    "One port|-p 22"
+    "Port list|-p 22,80,443"
+    "Range 1-1000|-p 1-1000"
+    "All ports|-p-"
+    "By service name|-p http,https"
+    "TCP and UDP|-sS -sU -p T:22,80,U:53,161"
+    "Top 100|-F"
+    "Top 500|--top-ports 500"
+    "All except 25|-p- --exclude-ports 25"
+    "In order 1-100|-r -p 1-100"
+)
+[[ -n $FTP ]] && SCANS+=("FTP bounce|-b")
+
+PDIR="$RUN_DIR/ports"
+mkdir -p "$PDIR"
+
+# port_task <ip> <file id> <title> <nmap args...>
+port_task() {
+    local ip=$1 out="$PDIR/$2" title=$3; shift 3
+    local -a opts=() speed=("${FAST[@]}")
     [[ $ip == *:* ]] && opts=(-6)
     [[ $ip == [Ff][Ee]80:* ]] && opts+=(-e "$IFACE")    # link-local needs an interface
-    grepfile="$RUN_DIR/ports_${ip//:/-}.gnmap"
-
-    printf '\n========== %s ==========\n' "$ip" >> "$PORTS"
-
-    # Stage 1: find open ports among all 65535 TCP ports
-    if ! nmap "${opts[@]}" -sS -Pn -n -p- -T4 --open -oG "$grepfile" "$ip" > /dev/null 2>> "$PORTS"; then
-        echo "    [!] TCP scan failed" | tee -a "$PORTS"
-    else
-        open=$(grep -oE '[0-9]+/open/tcp' "$grepfile" | cut -d/ -f1 | paste -sd, -)
-        if [[ -n $open ]]; then
-            echo "    open TCP ports: $open"
-            # Stage 2: service versions and default scripts on those ports only
-            nmap "${opts[@]}" -sS -sV -sC -Pn -n -p "$open" "$ip" >> "$PORTS" 2>&1
-        else
-            echo "    no open TCP ports found" | tee -a "$PORTS"
-        fi
-    fi
-
-    echo "    checking top 20 UDP ports"
-    echo "--- UDP (top 20) ---" >> "$PORTS"
-    nmap "${opts[@]}" -sU -Pn -n --top-ports 20 --open "$ip" >> "$PORTS" 2>&1
+    [[ $1 == -sI ]] && speed=()                         # idle scan must keep its own timing
+    [[ $1 == -sU ]] && speed=(-T4 --min-rate 1000)
+    local shown="nmap $* $ip"
+    [[ -n $FTP ]] && shown=${shown//"$FTP"/<ftp-login>}    # keep the password out of the report
+    printf '\n--- %s ---\n$ %s\n' "$title" "$shown" > "$out.txt"
+    nmap "${opts[@]}" -Pn -n "${speed[@]}" "$@" -oG "$out.gnmap" "$ip" >> "$out.txt" 2>&1 \
+        || echo "$ip $title: $(tail -n1 "$out.txt")" >> "$LOG"
 }
 
-echo; echo "=== 8. Port scanning of live hosts ==="
-echo "Port scan of $TARGET - $(date)" > "$PORTS"
+open_ports() {    # open_ports <host number>: ports reported as exactly "open"
+    local f
+    for f in "$PDIR/$1"-*.gnmap; do
+        [[ -f $f ]] && grep '^Host:' "$f" | grep -v 'Protocols:' | grep -oE '[0-9]+/open/(tcp|udp|sctp)'
+    done | awk -F/ '{print $1 "/" $3}' | sort -t/ -k2,2 -k1,1n -u
+}
+
 mapfile -t HOSTS < <(cut -f1 "$RESULT")
-if (( ${#HOSTS[@]} == 0 )); then
-    echo "No live hosts found" | tee -a "$PORTS"
-else
-    i=0
-    for ip in "${HOSTS[@]}"; do
-        i=$((i+1))
-        echo "[*] ($i/${#HOSTS[@]}) $ip"
-        scan_ports "$ip"
-    done
+IDLE=0
+if [[ -n $ZOMBIE ]]; then
+    for ip in "${HOSTS[@]}"; do [[ $ip != *:* ]] && IDLE=$((IDLE+1)); done
 fi
 
+start_stage "Port scan" $(( ${#HOSTS[@]} * (${#SCANS[@]} + 1) + IDLE )) "$PJOBS"
+
+for h in "${!HOSTS[@]}"; do
+    ip=${HOSTS[$h]}
+    for n in "${!SCANS[@]}"; do
+        IFS='|' read -r title argline <<< "${SCANS[$n]}"
+        read -ra args <<< "$argline"
+        if [[ $argline == -b ]]; then
+            [[ $ip == *:* ]] && { DONE=$((DONE+1)); continue; }    # IPv4 only
+            args+=("$FTP")
+        fi
+        submit port_task "$ip" "$h-$(printf '%02d' "$n")" "$title" "${args[@]}"
+    done
+done
+while (( RUNNING > 0 )); do reap; done
+
+# Idle scans run one at a time, because they share the zombie
+if [[ -n $ZOMBIE ]]; then
+    MAX=1
+    for h in "${!HOSTS[@]}"; do
+        [[ ${HOSTS[$h]} == *:* ]] && continue
+        submit port_task "${HOSTS[$h]}" "$h-90" "Idle" -sI "$ZOMBIE"
+    done
+    while (( RUNNING > 0 )); do reap; done
+    MAX=$PJOBS
+fi
+
+# Service versions and default scripts on the open TCP ports
+for h in "${!HOSTS[@]}"; do
+    tcp=$(open_ports "$h" | grep '/tcp$' | cut -d/ -f1 | paste -sd, -)
+    if [[ -n $tcp ]]; then
+        submit port_task "${HOSTS[$h]}" "$h-99" "Service versions" -sS -sV -sC -p "$tcp"
+    else
+        DONE=$((DONE+1))
+    fi
+done
+finish_stage
+
+# Build Open-Port.Text: summary first, then full output for each host
+{
+    echo "Port scan of $TARGET - $(date)"
+    echo; echo "===== SUMMARY (open ports) ====="
+    (( ${#HOSTS[@]} )) || echo "No live hosts found"
+    for h in "${!HOSTS[@]}"; do
+        all=$(open_ports "$h" | paste -sd' ' -)
+        echo "${HOSTS[$h]}: ${all:-none found}"
+    done
+    for h in "${!HOSTS[@]}"; do
+        printf '\n==================== %s ====================\n' "${HOSTS[$h]}"
+        cat "$PDIR/$h"-*.txt
+    done
+} > "$PORTS"
+SUMMARY=$(sed -n '/^===== SUMMARY/,/^$/p' "$PORTS")
+rm -rf "$PDIR"    # these files can contain the FTP login
+
 echo
-echo "=== Done ==="
+echo "$SUMMARY"
+echo
 echo "Live hosts  : $(wc -l < "$RESULT")  ->  $RESULT"
 echo "Other hosts : $(wc -l < "$OTHER")  ->  $OTHER"
 echo "Open ports  : $PORTS"
-echo "Raw output  : $RUN_DIR"
-echo
-cat "$RESULT"
+[[ -s $LOG ]] && echo "Failed scans: $(wc -l < "$LOG")  ->  $LOG"
