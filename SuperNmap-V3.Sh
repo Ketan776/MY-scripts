@@ -75,23 +75,28 @@ echo "  6) Full Scan"
 read -rp "Choose (comma-separate for more than one) [6]: " STAGE_CHOICE
 STAGE_CHOICE=${STAGE_CHOICE:-6}
 
-RUN_PORTS=0 RUN_SERVICE=0 RUN_OS=0 RUN_IDS=0
+RUN_DISCOVERY=0 RUN_PORTS=0 RUN_SERVICE=0 RUN_OS=0 RUN_IDS=0
 IFS=',' read -ra STAGE_LIST <<< "$STAGE_CHOICE"
 for c in "${STAGE_LIST[@]}"; do
     c=$(tr -dc '0-9' <<< "$c")
     case $c in
-        ""|1) ;;
+        ""|1) RUN_DISCOVERY=1 ;;
         2) RUN_PORTS=1 ;;
-        3) RUN_PORTS=1; RUN_SERVICE=1 ;;
+        3) RUN_SERVICE=1 ;;
         4) RUN_OS=1 ;;
         5) RUN_IDS=1 ;;
-        6) RUN_PORTS=1; RUN_SERVICE=1; RUN_OS=1; RUN_IDS=1 ;;
+        6) RUN_DISCOVERY=1; RUN_PORTS=1; RUN_SERVICE=1; RUN_OS=1; RUN_IDS=1 ;;
         *) die "Invalid scan choice: $c" ;;
     esac
 done
-# Stage 1 (host discovery) always runs: every later stage needs the live host list.
+# Each stage below only runs if you picked it directly, or picked Full Scan (6).
+# Stages 2-5 skip host discovery entirely when chosen on their own: they scan the
+# target address(es) you entered, the same way "nmap <options> <target>" would.
 
-read -rp "Run the SLAAC script? It sends router advertisements (test lab only) [y/N]: " SLAAC
+SLAAC=""
+if (( RUN_DISCOVERY )); then
+    read -rp "Run the SLAAC script? It sends router advertisements (test lab only) [y/N]: " SLAAC
+fi
 
 ZOMBIE="" FTP="" VULN=""
 if (( RUN_PORTS )); then
@@ -109,7 +114,7 @@ if (( RUN_IDS )); then
     echo
 fi
 
-touch "$RESULT" "$OTHER" || die "Cannot write in $WORK_DIR"
+(( RUN_DISCOVERY )) && { touch "$RESULT" "$OTHER" || die "Cannot write in $WORK_DIR"; }
 
 # Pull addresses from scan report lines, script output and traceroute hops
 extract_ips() {
@@ -171,7 +176,8 @@ finish_stage() {
     echo
 }
 
-# ---------- live host discovery ----------
+# ---------- Stage 1: live host discovery ----------
+if (( RUN_DISCOVERY )); then
 LABELS=() MODES=() CMDS=()
 declare -A SEEN
 # run "<label>" <live|info> <nmap args...>   (adds the scan to the queue)
@@ -252,6 +258,11 @@ for i in "${!CMDS[@]}"; do
 done
 
 mapfile -t HOSTS < <(cut -f1 "$RESULT")
+else
+    # No discovery: scan every address named by the target directly, as a plain
+    # "nmap <target>" would, instead of only hosts a ping sweep found.
+    mapfile -t HOSTS < "$SCOPE"
+fi
 
 # port_task <ip> <file id> <title> <nmap args...>   (used by stages 2, 4 and 5)
 port_task() {
@@ -397,35 +408,54 @@ pick() {
 
 SVC=()    # entries: "<host number>|<title>|<nmap arguments>"
 add() { SVC+=("$h|$1|$2"); }
-# add_port "<title>" "<nmap arguments>" <ports...>: only if one of the ports is open
+# add_port "<title>" "<nmap arguments>" <ports...>
+#   - after a port scan (Stage 2 ran too): only added if one of the ports was found open
+#   - standalone (Stage 3 picked on its own): always added, against the listed ports directly
 add_port() {
-    local title=$1 args=$2 found; shift 2
-    found=$(pick "${TCP[h]}" "$@")
-    [[ -n $found ]] && add "$title" "$args -p $found"
+    local title=$1 args=$2 ports; shift 2
+    if (( RUN_PORTS )); then
+        ports=$(pick "${TCP[h]}" "$@")
+        [[ -z $ports ]] && return
+    else
+        ports=$(IFS=,; echo "$*")
+    fi
+    add "$title" "$args -p $ports"
 }
 
 for h in "${!HOSTS[@]}"; do
-    t=${TCP[h]}
-    # UDP services
-    add "UDP top 20 versions" "-sU -sV --top-ports 20"
-    [[ -n ${UDP[h]} ]] && add "Open UDP port versions" "-sU -sV -p ${UDP[h]}"
-    add "OS detection" "-sS -O --osscan-guess"
-    [[ -n $(pick "${UDP[h]}" 161) ]] && add "SNMP info" "-sU -p 161 --script snmp-info,snmp-sysdescr"
-    [[ -n $(pick "${UDP[h]}" 123) ]] && add "NTP info" "-sU -p 123 --script ntp-info"
-    [[ -z $t ]] && continue
+    # With a port scan to draw on, restrict to the ports it found open.
+    # Standalone, there is no such list yet, so run plain "nmap -sV <target>"
+    # style commands and let each command find its own open ports.
+    if (( RUN_PORTS )); then
+        t=${TCP[h]}
+        add "UDP top 20 versions" "-sU -sV --top-ports 20"
+        [[ -n ${UDP[h]} ]] && add "Open UDP port versions" "-sU -sV -p ${UDP[h]}"
+        [[ -n $(pick "${UDP[h]}" 161) ]] && add "SNMP info" "-sU -p 161 --script snmp-info,snmp-sysdescr"
+        [[ -n $(pick "${UDP[h]}" 123) ]] && add "NTP info" "-sU -p 123 --script ntp-info"
+        if [[ -z $t ]]; then
+            continue    # the port scan found no open TCP ports here; nothing more to check
+        fi
+        PORTOPT="-p $t"
+    else
+        add "UDP top 20 versions" "-sU -sV --top-ports 20"
+        add "SNMP info" "-sU -p 161 --script snmp-info,snmp-sysdescr"
+        add "NTP info"  "-sU -p 123 --script ntp-info"
+        PORTOPT=""
+    fi
+    add "OS detection" "-sS -O --osscan-guess $PORTOPT"
 
-    # Basic version detection (all ports were already found by the port scan)
-    add "Version detection" "-sS -sV --reason -p $t"
+    # Basic version detection
+    add "Version detection" "-sS -sV --reason $PORTOPT"
     # Detection intensity
-    add "Version light"       "-sV --version-light -p $t"
-    add "Version intensity 5" "-sV --version-intensity 5 -p $t"
-    add "Version all"         "-sV --version-all -p $t"
-    add "Version trace"       "-sV --version-trace -p $t"
+    add "Version light"       "-sV --version-light $PORTOPT"
+    add "Version intensity 5" "-sV --version-intensity 5 $PORTOPT"
+    add "Version all"         "-sV --version-all $PORTOPT"
+    add "Version trace"       "-sV --version-trace $PORTOPT"
     # Scripts and OS detection
-    add "Default scripts" "-sV -sC -p $t"
-    add "Banner grab"     "-sV --script banner -p $t"
-    add "Versions and OS" "-sS -sV -O -p $t"
-    add "Aggressive"      "-A -p $t"
+    add "Default scripts" "-sV -sC $PORTOPT"
+    add "Banner grab"     "-sV --script banner $PORTOPT"
+    add "Versions and OS" "-sS -sV -O $PORTOPT"
+    add "Aggressive"      "-A $PORTOPT"
 
     # Service-specific scripts
     add_port "SSH"        "-sV --script ssh2-enum-algos,ssh-hostkey,ssh-auth-methods" 22
@@ -443,7 +473,7 @@ for h in "${!HOSTS[@]}"; do
     add_port "NFS/RPC"    "-sV --script rpcinfo,nfs-showmount" 111
 
     if [[ $VULN =~ ^[Yy]$ ]]; then
-        add "Vulnerability scripts" "-sV --script VULNSET -p $t"
+        add "Vulnerability scripts" "-sV --script VULNSET $PORTOPT"
         add_port "Port 9100 (can make printers print)" "-sV --allports" 9100
     fi
 done
@@ -535,22 +565,23 @@ mkdir -p "$PDIR"
 IDSARR=()    # entries: "<host number>|<title>|<nmap arguments>"
 addids() { IDSARR+=("$h|$1|$2"); }
 for h in "${!HOSTS[@]}"; do
-    addids "Fragmented packets"     "-f"
-    addids "Tiny fragments"         "-ff"
-    addids "Custom MTU"             "--mtu 24"
-    addids "Decoys (random)"        "-D RND:5"
-    addids "Spoofed source port 53" "-g 53"
-    addids "Spoofed source port 80" "--source-port 80"
-    addids "Extra data length"      "--data-length 25"
-    addids "Paranoid timing (T0)"   "-T0 --max-retries 1 --host-timeout 1m"
-    addids "Sneaky timing (T1)"     "-T1 --max-retries 1 --host-timeout 1m"
-    addids "Scan delay"             "--scan-delay 1s --max-retries 1 --host-timeout 1m"
-    addids "Rate limited"           "--max-rate 5"
-    addids "Bad checksum"           "--badsum"
-    addids "Spoofed MAC"            "--spoof-mac 0"
-    addids "ACK firewall map"       "-sA"
-    addids "Firewalk"               "--traceroute --script firewalk --host-timeout 2m"
-    addids "Firewall bypass script" "--script firewall-bypass"
+    addids "Fragmented packets"     "-f -p 1-100"
+    addids "Tiny fragments"         "-ff -p 1-100"
+    addids "Custom MTU"             "--mtu 24 -p 1-100"
+    addids "Decoys (random)"        "-D RND:5 -p 1-100"
+    addids "Spoofed source port 53" "-g 53 -p 1-100"
+    addids "Spoofed source port 80" "--source-port 80 -p 1-100"
+    addids "Extra data length"      "--data-length 25 -p 1-100"
+    # T0/T1 also set a multi-minute scan-delay; a later --scan-delay overrides just that part
+    addids "Paranoid timing (T0)"   "-T0 --scan-delay 10ms --max-retries 1 -p 1-100"
+    addids "Sneaky timing (T1)"     "-T1 --scan-delay 10ms --max-retries 1 -p 1-100"
+    addids "Scan delay"             "--scan-delay 200ms --max-retries 1 -p 1-100"
+    addids "Rate limited"           "--max-rate 5 -p 1-100"
+    addids "Bad checksum"           "--badsum -p 1-100"
+    addids "Spoofed MAC"            "--spoof-mac 0 -p 1-100"
+    addids "ACK firewall map"       "-sA -p 1-100"
+    addids "Firewalk"               "--traceroute --script firewalk --host-timeout 1m -p 1-100"
+    addids "Firewall bypass script" "--script firewall-bypass --host-timeout 1m"
     [[ ${HOSTS[$h]} != *:* ]] && addids "Decoys with own IP" "-D 203.0.113.5,203.0.113.6,ME,203.0.113.7"
 done
 
@@ -577,8 +608,10 @@ if (( RUN_PORTS )); then
     echo "$SUMMARY"
     echo
 fi
-echo "Live hosts   : $(wc -l < "$RESULT")  ->  $RESULT"
-echo "Other hosts  : $(wc -l < "$OTHER")  ->  $OTHER"
+if (( RUN_DISCOVERY )); then
+    echo "Live hosts   : $(wc -l < "$RESULT")  ->  $RESULT"
+    echo "Other hosts  : $(wc -l < "$OTHER")  ->  $OTHER"
+fi
 (( RUN_PORTS ))   && echo "Open ports   : $PORTS"
 (( RUN_SERVICE )) && echo "Services     : $SERVICES"
 (( RUN_OS ))      && echo "OS fingerprint: $OS_FILE"
